@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { XMLParser } from "fast-xml-parser";
 
 const DRY_RUN =
@@ -7,6 +9,12 @@ const DRY_RUN =
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID;
 const TOPIC_ID = process.env.TELEGRAM_TOPIC_ID;
+
+const MESSAGE_FORMAT = ["markdown", "rich_markdown"].includes(
+  (process.env.TELEGRAM_MESSAGE_FORMAT || "html").toLowerCase(),
+)
+  ? "rich_markdown"
+  : "html";
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 
@@ -23,6 +31,9 @@ const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
 
 const TELEGRAM_MAX_MESSAGE_LENGTH = 4096;
 const INTER_POST_DELAY_MS = 1500;
+
+// Telegram Bot API Rich Message limit: up to 32,768 UTF-8 characters.
+const RICH_MESSAGE_MAX_CHARS = 32768;
 
 const RLM = "\u200F";
 const LRM = "\u200E";
@@ -110,12 +121,6 @@ const TRANSLATION_RESPONSE_SCHEMA = {
   required: ["title", "description"],
 };
 
-if (!DRY_RUN && (!BOT_TOKEN || !CHAT_ID)) {
-  throw new Error(
-    "Missing Telegram environment variables (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID).",
-  );
-}
-
 function loadState() {
   if (!fs.existsSync(STATE_FILE)) {
     return { lastItemId: null, processedIds: [] };
@@ -179,6 +184,18 @@ function escapeHtml(text = "") {
     .replaceAll('"', "&quot;");
 }
 
+/**
+ * Escapes characters that could unintentionally trigger formatting in Telegram
+ * Rich Markdown (https://core.telegram.org/bots/api#rich-message-formatting-options).
+ */
+export function escapeRichMarkdownText(text = "") {
+  return String(text).replace(/([\\*_~`[\]|=$<>#])/g, "\\$1");
+}
+
+export function escapeRichMarkdownUrl(url = "") {
+  return String(url).replace(/([)\\])/g, "\\$1");
+}
+
 function stripHtml(text = "") {
   return decodeHtmlEntities(String(text).replace(/<[^>]*>/g, " "))
     .replace(/\s+/g, " ")
@@ -233,11 +250,20 @@ function startsWithPersian(text = "") {
   return /^[\s\u200F«»"'\(\[\u06F0-\u06F9]*[\u0600-\u06FF]/.test(text);
 }
 
+function containsPersian(text = "") {
+  return /[\u0600-\u06FF]/.test(text);
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
+async function fetchWithTimeout(
+  url,
+  options = {},
+  timeoutMs = 15000,
+  fetchImpl = fetch,
+) {
   const controller = new AbortController();
 
   const timeout = setTimeout(() => {
@@ -245,7 +271,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   }, timeoutMs);
 
   try {
-    return await fetch(url, {
+    return await fetchImpl(url, {
       ...options,
       signal: controller.signal,
     });
@@ -520,6 +546,122 @@ async function translateToPersian(title, description, context = {}) {
   };
 }
 
+function buildNewsMetaParts(item) {
+  const parts = [];
+  const author = stripHtml(item.author);
+  const jalaliDate = formatJalaliDate(item.date);
+
+  if (author) {
+    parts.push({ icon: "✍️", text: author });
+  }
+  if (jalaliDate) {
+    parts.push({ icon: "📅", text: jalaliDate });
+  }
+
+  return parts;
+}
+
+function buildReadMoreKeyboard(item) {
+  if (!item.link) return undefined;
+
+  return {
+    inline_keyboard: [
+      [
+        {
+          text: "مطالعه خبر اصلی ↗️",
+          url: item.link,
+        },
+      ],
+    ],
+  };
+}
+
+/**
+ * Builds an InputRichMessage object for Telegram's sendRichMessage API using
+ * Rich Markdown formatting (https://core.telegram.org/bots/api#rich-message-formatting-options).
+ */
+export function buildRichMarkdownMessage(
+  markdown,
+  { isRtl, skipEntityDetection = false } = {},
+) {
+  const normalized = String(markdown).replace(/\r\n/g, "\n").trim();
+
+  if (!normalized) {
+    throw new Error("Rich message markdown content cannot be empty.");
+  }
+
+  if (normalized.length > RICH_MESSAGE_MAX_CHARS) {
+    throw new Error(
+      `Rich message exceeds Telegram's ${RICH_MESSAGE_MAX_CHARS}-character limit (${normalized.length} chars).`,
+    );
+  }
+
+  const richMessage = {
+    markdown: normalized,
+  };
+
+  if (typeof isRtl === "boolean") {
+    richMessage.is_rtl = isRtl;
+  } else if (containsPersian(normalized)) {
+    richMessage.is_rtl = true;
+  }
+
+  if (skipEntityDetection) {
+    richMessage.skip_entity_detection = true;
+  }
+
+  return richMessage;
+}
+
+export function formatNewsRichMarkdown(item, translated) {
+  const sections = [`### 📰 ${escapeRichMarkdownText(translated.title)}`];
+
+  if (translated.description) {
+    sections.push(escapeRichMarkdownText(translated.description));
+  }
+
+  const metaParts = buildNewsMetaParts(item);
+
+  if (metaParts.length > 0) {
+    sections.push(
+      metaParts
+        .map(({ icon, text }) => `${icon} ${escapeRichMarkdownText(text)}`)
+        .join(" · "),
+    );
+  }
+
+  if (item.link) {
+    sections.push(
+      `[مطالعه خبر اصلی در Omarchy](${escapeRichMarkdownUrl(item.link)})`,
+    );
+  }
+
+  sections.push(`🆔 [@OmarchyParsi](https://t.me/OmarchyParsi)`);
+
+  return buildRichMarkdownMessage(sections.join("\n\n"), {
+    isRtl: Boolean(translated.success),
+  });
+}
+
+function buildRichTelegramPayload(item, translated) {
+  const payload = {
+    chat_id: CHAT_ID,
+    rich_message: formatNewsRichMarkdown(item, translated),
+  };
+
+  if (TOPIC_ID) {
+    payload.message_thread_id = Number(TOPIC_ID);
+  }
+
+  const replyMarkup = buildReadMoreKeyboard(item);
+
+  if (replyMarkup) {
+    payload.reply_markup = replyMarkup;
+  }
+
+  return payload;
+}
+
 function buildTelegramPayload(item, translated) {
   // Persian content gets explicit RTL on every paragraph.
   // English fallback gets no direction forcing.
@@ -527,16 +669,9 @@ function buildTelegramPayload(item, translated) {
 
   const headerLine = `${contentDirection}📰 <b>${escapeHtml(translated.title)}</b>`;
 
-  const metaParts = [];
-  const author = stripHtml(item.author);
-  const jalaliDate = formatJalaliDate(item.date);
-
-  if (author) {
-    metaParts.push(`✍️ ${escapeHtml(author)}`);
-  }
-  if (jalaliDate) {
-    metaParts.push(`📅 ${escapeHtml(jalaliDate)}`);
-  }
+  const metaParts = buildNewsMetaParts(item).map(
+    ({ icon, text }) => `${icon} ${escapeHtml(text)}`,
+  );
 
   const metaLine = metaParts.length > 0 ? `${RLM}${metaParts.join(" · ")}` : "";
 
@@ -589,17 +724,10 @@ function buildTelegramPayload(item, translated) {
     payload.message_thread_id = Number(TOPIC_ID);
   }
 
-  if (item.link) {
-    payload.reply_markup = {
-      inline_keyboard: [
-        [
-          {
-            text: "مطالعه خبر اصلی ↗️",
-            url: item.link,
-          },
-        ],
-      ],
-    };
+  const replyMarkup = buildReadMoreKeyboard(item);
+
+  if (replyMarkup) {
+    payload.reply_markup = replyMarkup;
   }
 
   return payload;
@@ -618,11 +746,16 @@ async function sendTelegramMessage(item) {
     },
   );
 
-  const payload = buildTelegramPayload(item, translated);
+  const isRich = MESSAGE_FORMAT === "rich_markdown";
+  const payload = isRich
+    ? buildRichTelegramPayload(item, translated)
+    : buildTelegramPayload(item, translated);
 
   if (DRY_RUN) {
-    console.log("\n--- DRY RUN TELEGRAM PAYLOAD ---");
-    console.log(payload.text);
+    console.log(
+      `\n--- DRY RUN TELEGRAM PAYLOAD (${isRich ? "sendRichMessage" : "sendMessage"}) ---`,
+    );
+    console.log(isRich ? JSON.stringify(payload.rich_message, null, 2) : payload.text);
     if (payload.reply_markup) {
       console.log("Inline keyboard:", JSON.stringify(payload.reply_markup));
     }
@@ -630,12 +763,24 @@ async function sendTelegramMessage(item) {
     return;
   }
 
+  await postTelegram(isRich ? "sendRichMessage" : "sendMessage", payload);
+}
+
+/**
+ * Calls a Telegram Bot API method with timeouts and retries on 429/5xx and
+ * transient network errors.
+ */
+async function postTelegram(
+  method,
+  payload,
+  { botToken = BOT_TOKEN, fetchImpl = fetch } = {},
+) {
   const maxAttempts = 3;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       const response = await fetchWithTimeout(
-        `https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`,
+        `https://api.telegram.org/bot${botToken}/${method}`,
         {
           method: "POST",
           headers: {
@@ -644,12 +789,13 @@ async function sendTelegramMessage(item) {
           body: JSON.stringify(payload),
         },
         TELEGRAM_TIMEOUT_MS,
+        fetchImpl,
       );
 
       const result = await response.json().catch(() => ({}));
 
       if (response.ok && result.ok) {
-        return;
+        return result;
       }
 
       const retryAfterSec = result?.parameters?.retry_after;
@@ -686,7 +832,98 @@ async function sendTelegramMessage(item) {
   }
 }
 
+/**
+ * Sends a Rich Markdown message using Telegram Bot API's sendRichMessage method.
+ */
+export async function sendTelegramRichMarkdown(
+  markdown,
+  {
+    isRtl,
+    skipEntityDetection = false,
+    dryRun = false,
+    chatId = CHAT_ID,
+    topicId = TOPIC_ID,
+    botToken = BOT_TOKEN,
+    fetchImpl = fetch,
+  } = {},
+) {
+  const richMessage = buildRichMarkdownMessage(markdown, {
+    isRtl,
+    skipEntityDetection,
+  });
+
+  const payload = {
+    chat_id: chatId,
+    rich_message: richMessage,
+  };
+
+  if (topicId) {
+    payload.message_thread_id = Number(topicId);
+  }
+
+  if (dryRun) {
+    console.log(JSON.stringify(payload, null, 2));
+    return { ok: true, dryRun: true, payload };
+  }
+
+  if (!botToken || !chatId) {
+    throw new Error(
+      "Missing Telegram environment variables (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID).",
+    );
+  }
+
+  return postTelegram("sendRichMessage", payload, { botToken, fetchImpl });
+}
+
+function parseCliArgs(argv) {
+  const args = {
+    markdown: null,
+    markdownFile: null,
+    isRtl: undefined,
+    skipEntityDetection: argv.includes("--skip-entity-detection"),
+  };
+
+  if (argv.includes("--rtl")) {
+    args.isRtl = true;
+  } else if (argv.includes("--ltr")) {
+    args.isRtl = false;
+  }
+
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--markdown" && argv[i + 1]) {
+      args.markdown = argv[i + 1];
+      i++;
+    } else if (argv[i] === "--markdown-file" && argv[i + 1]) {
+      args.markdownFile = argv[i + 1];
+      i++;
+    }
+  }
+
+  return args;
+}
+
 async function main() {
+  const cli = parseCliArgs(process.argv.slice(2));
+
+  if (cli.markdown !== null || cli.markdownFile !== null) {
+    const content = cli.markdownFile
+      ? fs.readFileSync(cli.markdownFile, "utf8")
+      : cli.markdown;
+
+    await sendTelegramRichMarkdown(content, {
+      isRtl: cli.isRtl,
+      skipEntityDetection: cli.skipEntityDetection,
+      dryRun: DRY_RUN,
+    });
+    return;
+  }
+
+  if (!DRY_RUN && (!BOT_TOKEN || !CHAT_ID)) {
+    throw new Error(
+      "Missing Telegram environment variables (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID).",
+    );
+  }
+
   const state = loadState();
   const processedSet = new Set(state.processedIds);
 
@@ -766,7 +1003,13 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
+const isDirectRun =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun) {
+  main().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
