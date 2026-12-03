@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import { XMLParser } from "fast-xml-parser";
 
+const DRY_RUN =
+  process.argv.includes("--dry-run") || process.env.DRY_RUN === "1";
+
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID;
 const TOPIC_ID = process.env.TELEGRAM_TOPIC_ID;
@@ -17,6 +20,9 @@ const GEMINI_TIMEOUT_MS = 20000;
 const TELEGRAM_TIMEOUT_MS = 15000;
 
 const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
+
+const TELEGRAM_MAX_MESSAGE_LENGTH = 4096;
+const INTER_POST_DELAY_MS = 1500;
 
 const RLM = "\u200F";
 const LRM = "\u200E";
@@ -104,8 +110,10 @@ const TRANSLATION_RESPONSE_SCHEMA = {
   required: ["title", "description"],
 };
 
-if (!BOT_TOKEN || !CHAT_ID || !TOPIC_ID) {
-  throw new Error("Missing Telegram environment variables.");
+if (!DRY_RUN && (!BOT_TOKEN || !CHAT_ID)) {
+  throw new Error(
+    "Missing Telegram environment variables (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID).",
+  );
 }
 
 function loadState() {
@@ -243,6 +251,21 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
     });
   } finally {
     clearTimeout(timeout);
+  }
+}
+
+function formatJalaliDate(dateString) {
+  if (!dateString) return "";
+
+  const parsed = new Date(dateString);
+  if (Number.isNaN(parsed.getTime())) return "";
+
+  try {
+    return new Intl.DateTimeFormat("fa-IR-u-ca-persian", {
+      dateStyle: "medium",
+    }).format(parsed);
+  } catch {
+    return "";
   }
 }
 
@@ -497,6 +520,91 @@ async function translateToPersian(title, description, context = {}) {
   };
 }
 
+function buildTelegramPayload(item, translated) {
+  // Persian content gets explicit RTL on every paragraph.
+  // English fallback gets no direction forcing.
+  const contentDirection = translated.success ? RLM : "";
+
+  const headerLine = `${contentDirection}📰 <b>${escapeHtml(translated.title)}</b>`;
+
+  const metaParts = [];
+  const author = stripHtml(item.author);
+  const jalaliDate = formatJalaliDate(item.date);
+
+  if (author) {
+    metaParts.push(`✍️ ${escapeHtml(author)}`);
+  }
+  if (jalaliDate) {
+    metaParts.push(`📅 ${escapeHtml(jalaliDate)}`);
+  }
+
+  const metaLine = metaParts.length > 0 ? `${RLM}${metaParts.join(" · ")}` : "";
+
+  const sourceLine = `${RLM}<a href="${escapeHtml(
+    item.link,
+  )}">مطالعه خبر اصلی در Omarchy</a>`;
+
+  // Explicitly keep community attribution LTR / left aligned.
+  const communityLine = `${LRM}🆔 <a href="https://t.me/OmarchyParsi">@OmarchyParsi</a>`;
+
+  const suffixParts = [metaLine, sourceLine, communityLine].filter(Boolean);
+  const suffix = `\n\n${suffixParts.join("\n\n")}`;
+
+  let descriptionBlock = "";
+
+  if (translated.description) {
+    // Telegram's 4096 limit counts visible characters, not HTML markup, so
+    // measuring the raw description against the HTML header/suffix is a
+    // conservative bound. Trim before escaping so no entity is cut in half.
+    const maxDescLength =
+      TELEGRAM_MAX_MESSAGE_LENGTH -
+      headerLine.length -
+      suffix.length -
+      (translated.description.match(/\n/g)?.length ?? 0) -
+      4; // "\n\n" + RLM + safety margin
+
+    const rawDesc =
+      translated.description.length > maxDescLength
+        ? `${translated.description.slice(0, Math.max(0, maxDescLength - 1)).trimEnd()}…`
+        : translated.description;
+
+    const escapedDesc = escapeHtml(rawDesc);
+    const safeDesc = translated.success ? applyRtl(escapedDesc) : escapedDesc;
+
+    if (rawDesc) {
+      descriptionBlock = `\n\n${safeDesc}`;
+    }
+  }
+
+  const text = `${headerLine}${descriptionBlock}${suffix}`;
+
+  const payload = {
+    chat_id: CHAT_ID,
+    text,
+    parse_mode: "HTML",
+    disable_web_page_preview: false,
+  };
+
+  if (TOPIC_ID) {
+    payload.message_thread_id = Number(TOPIC_ID);
+  }
+
+  if (item.link) {
+    payload.reply_markup = {
+      inline_keyboard: [
+        [
+          {
+            text: "مطالعه خبر اصلی ↗️",
+            url: item.link,
+          },
+        ],
+      ],
+    };
+  }
+
+  return payload;
+}
+
 async function sendTelegramMessage(item) {
   const originalDescription = truncateAtWord(stripHtml(item.description), 500);
   const articleText = truncateAtWord(stripHtml(item.content), 1500);
@@ -510,29 +618,17 @@ async function sendTelegramMessage(item) {
     },
   );
 
-  // Persian content gets explicit RTL on every paragraph.
-  // English fallback gets no direction forcing.
-  const contentDirection = translated.success ? RLM : "";
+  const payload = buildTelegramPayload(item, translated);
 
-  const sourceLine = `${RLM}<a href="${escapeHtml(
-    item.link,
-  )}">مطالعه خبر اصلی در Omarchy</a>`;
-
-  // Explicitly keep community attribution LTR / left aligned.
-  const communityLine = `${LRM}🆔 <a href="https://t.me/OmarchyParsi">@OmarchyParsi</a>`;
-
-  let text = `${contentDirection}📰 <b>${escapeHtml(translated.title)}</b>`;
-
-  if (translated.description) {
-    const formattedDescription = translated.success
-      ? applyRtl(escapeHtml(translated.description))
-      : escapeHtml(translated.description);
-    text += `\n\n${formattedDescription}`;
+  if (DRY_RUN) {
+    console.log("\n--- DRY RUN TELEGRAM PAYLOAD ---");
+    console.log(payload.text);
+    if (payload.reply_markup) {
+      console.log("Inline keyboard:", JSON.stringify(payload.reply_markup));
+    }
+    console.log("--- END DRY RUN ---\n");
+    return;
   }
-
-  text += `\n\n${sourceLine}`;
-
-  text += `\n\n${communityLine}`;
 
   const maxAttempts = 3;
 
@@ -545,13 +641,7 @@ async function sendTelegramMessage(item) {
           headers: {
             "Content-Type": "application/json",
           },
-          body: JSON.stringify({
-            chat_id: CHAT_ID,
-            message_thread_id: Number(TOPIC_ID),
-            text,
-            parse_mode: "HTML",
-            disable_web_page_preview: false,
-          }),
+          body: JSON.stringify(payload),
         },
         TELEGRAM_TIMEOUT_MS,
       );
@@ -611,6 +701,12 @@ async function main() {
 
   const newestItem = items[0];
 
+  if (DRY_RUN) {
+    console.log("Dry-run mode enabled. Previewing newest item without modifying state.");
+    await sendTelegramMessage(newestItem);
+    return;
+  }
+
   // First run:
   // remember the newest article
   // without posting old history.
@@ -651,7 +747,8 @@ async function main() {
     return;
   }
 
-  for (const item of newItems) {
+  for (let index = 0; index < newItems.length; index++) {
+    const item = newItems[index];
     console.log(`Posting: ${item.title}`);
 
     await sendTelegramMessage(item);
@@ -662,6 +759,10 @@ async function main() {
       processedIds: [...processedSet],
       updatedAt: new Date().toISOString(),
     });
+
+    if (index < newItems.length - 1) {
+      await sleep(INTER_POST_DELAY_MS);
+    }
   }
 }
 
