@@ -102,6 +102,17 @@ Optional CLI flags:
 
 RSS posts also honour `--dry-run` / `DRY_RUN=1`, printing the payload for the newest item without touching `state.json`.
 
+## Development
+
+The code lives in `src/` (`feed`, `state`, `translate`, `telegram`, `index`); `bot.js` is the entry point.
+
+```bash
+npm ci                      # install exact dependencies from package-lock.json
+cp .env.example .env        # fill in your own tokens (never commit .env)
+node --env-file=.env bot.js --dry-run   # preview the newest post without sending
+npm test                    # run the unit tests (also run by CI on every push and PR)
+```
+
 ## Community
 
 Telegram:

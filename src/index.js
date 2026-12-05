@@ -173,11 +173,22 @@ export async function main({
     });
 
     processedSet.add(item.id);
+
+    // Only remember the new ETag / Last-Modified once every new item has been
+    // posted. If a later post fails, the next run must re-download the feed
+    // (not get a 304) so the remaining items are retried.
+    const isLastItem = index === diff.items.length - 1;
     saveState({
       lastItemId: item.id,
       processedIds: [...processedSet],
       updatedAt: new Date().toISOString(),
-      ...cacheFields,
+      ...(isLastItem
+        ? cacheFields
+        : {
+            feedUrl: state.feedUrl,
+            etag: state.etag,
+            lastModified: state.lastModified,
+          }),
     });
 
     if (index < diff.items.length - 1) {
